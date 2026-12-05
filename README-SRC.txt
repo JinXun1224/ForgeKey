@@ -1,5 +1,5 @@
 ForgeKey 1.0.1 源码包
-（基于 Oh My Keymint ）
+（基于 Oh My Keymint 1.3.0 + Keymint Panel 1.0.4）
 
 目录
 ----
