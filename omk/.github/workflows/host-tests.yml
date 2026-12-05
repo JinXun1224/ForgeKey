@@ -1,0 +1,42 @@
+name: Host tests
+
+# Runs the parts of the test suite that do not need an Android SDK, NDK, or
+# device. This is not a substitute for the on-device gate that AGENTS.md
+# requires; it exists so that regressions in the platform-independent crates are
+# caught on every pull request.
+#
+# Crates that need Android to build are excluded on purpose:
+#   - kmr-common, kmr-ta and kmr-tests run an AIDL generator that requires
+#     ANDROID_HOME plus SDK build-tools, and link the NDK Binder shim.
+#   - injector and the keymint binary link Android Binder and mind the NDK.
+# Verified locally: kmr-wire, kmr-derive and watchdog_rs test cleanly on Linux.
+
+on:
+  pull_request:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_HUSKY_DONT_INSTALL_HOOKS: '1'
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Install Rust toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        toolchain: nightly
+
+    - name: Run platform-independent tests
+      run: |
+        cargo test -p kmr-wire -p kmr-derive -p watchdog_rs --no-fail-fast
+
+    - name: Check formatting of platform-independent crates
+      run: cargo fmt -p kmr-wire -p kmr-derive -p watchdog_rs -- --check

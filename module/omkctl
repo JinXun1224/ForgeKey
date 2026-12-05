@@ -1,0 +1,12 @@
+#!/system/bin/sh
+# Stable entry point for omkctl. The real binary lives under libs/<abi>/ and is
+# picked at run time, so this path does not depend on the device ABI.
+MODDIR=${0%/*}
+for abi in arm64-v8a x86_64; do
+  binary="$MODDIR/libs/$abi/omkctl"
+  if [ -x "$binary" ]; then
+    exec "$binary" "$@"
+  fi
+done
+echo "omkctl: no omkctl binary for this ABI under $MODDIR/libs" >&2
+exit 127

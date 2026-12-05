@@ -1,0 +1,40 @@
+# With `[filter].enabled = true`, a UID is intercepted when any package
+# sharing that UID is listed in `scoop`.
+# Filter deny settings still apply to every package resolved for the UID.
+
+version = 1
+
+scoop = [
+  "io.github.vvb2060.keyattestation",
+  "com.google.android.gsf",
+  "com.google.android.gms",
+  "com.android.vending",
+  "com.eltavine.duckdetector",
+]
+
+[main]
+enabled = true
+log_level = "debug"
+
+[filter]
+enabled = true
+deny_packages = []
+block_android_package = true
+allow_unknown_package = false
+# Shared-system-UID (uid 1000) applications that may use OMK when the exact
+# process name and its Binder SELinux SID both match. An empty map disables the
+# exception. Never add a binding without verifying the process name and SID on
+# the target firmware.
+system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
+
+[intercept]
+get_security_level = true
+get_key_entry = true
+update_subcomponent = true
+list_entries = true
+delete_key = true
+grant = true
+ungrant = true
+get_number_of_entries = true
+list_entries_batched = true
+get_supplementary_attestation_info = true

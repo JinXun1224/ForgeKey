@@ -1,0 +1,1238 @@
+#!/system/bin/sh
+# shellcheck disable=SC3043  # Android sh (mksh) implements local
+# Keymint Panel privileged helper.
+#
+# Every mutating action is performed here, not in the WebUI, so that file
+# ownership, SELinux labels, backups and atomic replacement stay consistent
+# with what OhMyKeymint (OMK) expects.
+#
+# This script is not a part of OhMyKeymint. It only reads and writes the
+# documented OMK files:
+#   /data/misc/keystore/omk/{config.toml,injector.toml,keybox.xml,keybox_strongbox.xml}
+#   /data/adb/omk/{restart.keymint,restart.injector,restart.all}
+#
+# Machine readable commands print "key=value" lines.
+
+OMK_ID=oh_my_keymint
+
+MODDIR=${0%/*}
+case "$MODDIR" in
+  /*) ;;
+  *) MODDIR=$(cd "$MODDIR" 2>/dev/null && pwd) || MODDIR=${0%/*} ;;
+esac
+PANEL_DIR=${MODDIR%/*}
+# This copy lives inside the OhMyKeymint module, so the panel is built in:
+# webroot/ and action.sh are real files there and no module.prop juggling is needed.
+PANEL_BUILTIN=1
+PANEL_VERSION=1.0.4
+
+OMK_MOD=/data/adb/modules/$OMK_ID
+OMK_DATA=/data/misc/keystore/omk
+OMK_STATE=/data/adb/omk
+LOGS_DIR=$OMK_DATA/logs
+
+STATE=/data/adb/keymint_panel
+BACKUPS=$STATE/backups
+EXPORTS=/sdcard/Download/KeymintPanel
+SERVICE_D=/data/adb/service.d
+ANCHOR=$SERVICE_D/keymint_panel.sh
+LOCK=$STATE/write.lock
+
+KEYSTORE_UID=1017
+KEYSTORE_GID=1017
+
+MAX_CONFIG_BYTES=262144
+MAX_KEYBOX_BYTES=1048576
+KEEP_BACKUPS=30
+HISTORY_FILE=$STATE/keybox_history.log
+POLICY_FILE=$STATE/keybox_policy.conf
+AUTO_FILE=$STATE/keybox_auto.conf
+
+CONFIG_FILE=$OMK_DATA/config.toml
+INJECTOR_FILE=$OMK_DATA/injector.toml
+KEYBOX_FILE=$OMK_DATA/keybox.xml
+STRONGBOX_FILE=$OMK_DATA/keybox_strongbox.xml
+
+say() { printf '%s\n' "$*"; }
+err() { printf '! %s\n' "$*" >&2; }
+field() { printf '%s=%s\n' "$1" "$2"; }
+
+need_root() {
+  [ "$(id -u 2>/dev/null)" = "0" ] || { err "this helper must run as root"; exit 1; }
+}
+
+bool() { if "$@" >/dev/null 2>&1; then echo 1; else echo 0; fi; }
+
+# kill -0 with pid 0 would signal the caller's process group, so reject it.
+alive() {
+  case "${1:-}" in
+    ''|*[!0-9]*|0|1) return 1 ;;
+  esac
+  kill -0 "$1" 2>/dev/null
+}
+
+file_mtime() { stat -c %Y "$1" 2>/dev/null || echo 0; }
+file_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+file_sha256() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+
+count_matches() {
+  local c
+  c=$(grep -cE "$1" "$2" 2>/dev/null || true)
+  echo "${c:-0}"
+}
+
+ensure_state() {
+  mkdir -p "$STATE" "$BACKUPS" 2>/dev/null || true
+  chmod 0700 "$STATE" "$BACKUPS" 2>/dev/null || true
+  chown 0:0 "$STATE" "$BACKUPS" 2>/dev/null || true
+}
+
+# Sets the SELinux label of $1. $2 is an optional existing path to copy from.
+fix_label() {
+  local target ref
+  target=$1
+  ref=$2
+  [ -e "$target" ] || return 0
+  if command -v restorecon >/dev/null 2>&1; then
+    restorecon "$target" 2>/dev/null && return 0
+  fi
+  if command -v chcon >/dev/null 2>&1; then
+    if [ -n "$ref" ] && [ -e "$ref" ]; then
+      chcon --reference="$ref" "$target" 2>/dev/null && return 0
+    fi
+    chcon u:object_r:keystore_data_file:s0 "$target" 2>/dev/null && return 0
+  fi
+  return 0
+}
+
+keystore_owner() {
+  local target
+  [ -e "$1" ] || return 0
+  chown "$KEYSTORE_UID:$KEYSTORE_GID" "$1" 2>/dev/null || return 1
+}
+
+ensure_omk_dir_perms() {
+  [ -d "$OMK_DATA" ] || return 0
+  chown "$KEYSTORE_UID:$KEYSTORE_GID" "$OMK_DATA" 2>/dev/null || true
+  chmod 0770 "$OMK_DATA" 2>/dev/null || true
+  if [ -d "$LOGS_DIR" ]; then
+    chown "$KEYSTORE_UID:$KEYSTORE_GID" "$LOGS_DIR" 2>/dev/null || true
+    chmod 0770 "$LOGS_DIR" 2>/dev/null || true
+  fi
+}
+
+# --- locking -------------------------------------------------------------
+
+lock_write() {
+  local mtime now
+  ensure_state
+  if mkdir "$LOCK" 2>/dev/null; then
+    LOCKED=1
+    return 0
+  fi
+  # Remove a stale lock left by a killed WebUI session.
+  mtime=$(file_mtime "$LOCK")
+  now=$(date +%s)
+  if [ -n "$mtime" ] && [ "$mtime" -gt 0 ] && [ $((now - mtime)) -gt 120 ]; then
+    rmdir "$LOCK" 2>/dev/null || true
+    if mkdir "$LOCK" 2>/dev/null; then
+      LOCKED=1
+      return 0
+    fi
+  fi
+  err "another save is still in progress, please retry"
+  exit 4
+}
+
+unlock_write() {
+  [ "${LOCKED:-0}" = "1" ] && rmdir "$LOCK" 2>/dev/null
+  LOCKED=0
+}
+
+# --- backups -------------------------------------------------------------
+
+prune_backups() {
+  local kind old
+  kind=$1
+  # shellcheck disable=SC2012
+  ls -1t "$BACKUPS/$kind"-* 2>/dev/null | awk -v keep="$KEEP_BACKUPS" 'NR > keep' |
+    while IFS= read -r old; do
+      [ -n "$old" ] && rm -f "$old"
+    done
+}
+
+backup_file() {
+  local name src dest
+  name=$1
+  src=$2
+  ensure_state
+  [ -f "$src" ] || return 0
+  dest=$BACKUPS/$name-$(date +%Y%m%d-%H%M%S).${3:-toml}
+  cp -f "$src" "$dest" 2>/dev/null || return 1
+  chmod 0600 "$dest" 2>/dev/null || true
+  prune_backups "$name"
+  field backup "$dest"
+}
+
+# --- install primitives (caller holds the lock) --------------------------
+
+install_toml() {
+  local name src target size
+  name=$1
+  src=$2
+
+  case "$name" in
+    injector) target=$INJECTOR_FILE ;;
+    config) target=$CONFIG_FILE ;;
+    *) err "unknown config: $name"; return 2 ;;
+  esac
+
+  [ -f "$src" ] || { err "missing source: $src"; return 3; }
+  [ -s "$src" ] || { err "refusing to install an empty file"; return 5; }
+  size=$(file_size "$src")
+  [ "$size" -le "$MAX_CONFIG_BYTES" ] || { err "payload too large: $size bytes"; return 5; }
+
+  grep -qE '^[[:space:]]*version[[:space:]]*=' "$src" || { err "missing version field"; return 6; }
+  case "$name" in
+    injector)
+      grep -qE '^[[:space:]]*scoop[[:space:]]*=' "$src" || { err "missing scoop field"; return 6; }
+      grep -qE '^[[:space:]]*\[main\]' "$src" || { err "missing [main] section"; return 6; }
+      ;;
+    config)
+      grep -qE '^[[:space:]]*\[main\]' "$src" || { err "missing [main] section"; return 6; }
+      grep -qE '^[[:space:]]*\[trust\]' "$src" || { err "missing [trust] section"; return 6; }
+      ;;
+  esac
+
+  backup_file "$name" "$target" toml
+  keystore_owner "$src" || { err "failed to set keystore ownership"; return 7; }
+  chmod 0600 "$src" 2>/dev/null || true
+  fix_label "$src" "$target"
+  mv -f "$src" "$target" || { err "failed to replace $target"; return 7; }
+  keystore_owner "$target" || true
+  chmod 0600 "$target" 2>/dev/null || true
+  fix_label "$target" "$OMK_DATA"
+
+  field ok 1
+  field file "$target"
+  field bytes "$size"
+}
+
+install_keybox() {
+  local which src target size
+  which=$1
+  src=$2
+
+  case "$which" in
+    tee) target=$KEYBOX_FILE ;;
+    strongbox) target=$STRONGBOX_FILE ;;
+    *) err "keybox target must be tee or strongbox"; return 2 ;;
+  esac
+
+  [ -d "$OMK_DATA" ] || { err "OMK data directory is missing"; return 3; }
+  [ -f "$src" ] || { err "missing source: $src"; return 3; }
+  size=$(file_size "$src")
+  [ "$size" -le "$MAX_KEYBOX_BYTES" ] || { err "keybox is larger than 1 MiB"; return 5; }
+  grep -qE '<AndroidAttestation|<Keybox' "$src" || { err "not a Keybox/AndroidAttestation keybox"; return 6; }
+  [ "$size" -gt 64 ] || { err "keybox is empty"; return 5; }
+  grep -qE '</AndroidAttestation>|</Keybox>' "$src" || { err "keybox is truncated (missing closing tag)"; return 6; }
+  grep -q '<Key algorithm="ecdsa">' "$src" || { err "keybox has no ECDSA key"; return 6; }
+  grep -q '<PrivateKey' "$src" || { err "keybox has no private key"; return 6; }
+  grep -q '<Certificate' "$src" || { err "keybox has no certificate"; return 6; }
+
+  backup_file "keybox-$which" "$target" xml
+  keystore_owner "$src" || { err "failed to set keystore ownership"; return 7; }
+  chmod 0600 "$src" 2>/dev/null || true
+  fix_label "$src" "$target"
+  mv -f "$src" "$target" || { err "failed to replace $target"; return 7; }
+  keystore_owner "$target" || true
+  chmod 0600 "$target" 2>/dev/null || true
+  fix_label "$target" "$OMK_DATA"
+
+  field ok 1
+  field path "$target"
+  field bytes "$size"
+  field sha256 "$(file_sha256 "$target")"
+}
+
+# --- commands ------------------------------------------------------------
+
+cmd_read() {
+  local target
+  case "$1" in
+    injector) target=$INJECTOR_FILE ;;
+    config) target=$CONFIG_FILE ;;
+    keybox) target=$KEYBOX_FILE ;;
+    keybox_strongbox) target=$STRONGBOX_FILE ;;
+    *) err "unknown file: $1"; exit 2 ;;
+  esac
+  [ -f "$target" ] || { err "missing: $target"; exit 3; }
+  cat "$target" || exit 1
+}
+
+cmd_read_any() {
+  local target
+  case "$1" in
+    /*) ;;
+    *) err "path must be absolute"; exit 2 ;;
+  esac
+  [ -f "$1" ] || { err "missing: $1"; exit 3; }
+  cat "$1" || exit 1
+}
+
+# stage_payload <source-path-or-empty> <dest-path>
+# Copies the payload to dest. With an empty source path, base64 is read from
+# stdin instead, so the WebUI can send small documents inline.
+stage_payload() {
+  local src dest
+  src=$1
+  dest=$2
+  umask 077
+  if [ -n "$src" ]; then
+    [ -f "$src" ] || { err "missing: $src"; return 3; }
+    cp -f "$src" "$dest" 2>/dev/null || { err "failed to stage payload"; return 7; }
+  else
+    base64 -d > "$dest" 2>/dev/null || { err "invalid base64 payload"; return 5; }
+  fi
+  return 0
+}
+
+cmd_write() {
+  local name src tmp rc
+  name=$1
+  src=$2
+  case "$name" in
+    injector|config) ;;
+    *) err "unknown config: $name"; exit 2 ;;
+  esac
+  [ -d "$OMK_DATA" ] || { err "OMK data directory is missing: $OMK_DATA"; exit 3; }
+
+  lock_write
+  tmp=$OMK_DATA/.$name.toml.tmp.$$
+  if ! stage_payload "$src" "$tmp"; then
+    rm -f "$tmp"
+    unlock_write
+    exit 5
+  fi
+
+  install_toml "$name" "$tmp"
+  rc=$?
+  rm -f "$tmp"
+  unlock_write
+  exit $rc
+}
+
+cmd_restart() {
+  local what
+  what=$1
+  case "$what" in
+    keymint|injector|all) ;;
+    *) err "restart target must be keymint, injector or all"; exit 2 ;;
+  esac
+  mkdir -p "$OMK_STATE" 2>/dev/null || { err "OMK state directory is missing: $OMK_STATE"; exit 3; }
+  : > "$OMK_STATE/restart.$what" || { err "failed to create restart request"; exit 7; }
+
+  field ok 1
+  field target "$what"
+  field requested_at "$(date +%s)"
+  field keymint_pid "$(pidof keymint 2>/dev/null | awk '{print $1}')"
+  field keystore_pid "$(pidof keystore2 2>/dev/null | awk '{print $1}')"
+}
+
+cmd_start_daemons() {
+  local script
+  script=$OMK_MOD/service.sh
+  [ -f "$script" ] || { err "OMK service script not found"; exit 3; }
+  sh "$script" >/dev/null 2>&1
+  field ok 1
+  field keymint_pid "$(pidof keymint 2>/dev/null | awk '{print $1}')"
+  field keystore_pid "$(pidof keystore2 2>/dev/null | awk '{print $1}')"
+}
+
+cmd_log() {
+  local name lines logfile
+  name=$1
+  lines=${2:-200}
+  case "$name" in
+    keymint|injector) ;;
+    *) err "log must be keymint or injector"; exit 2 ;;
+  esac
+  case "$lines" in
+    ''|*[!0-9]*) lines=200 ;;
+  esac
+  [ "$lines" -ge 1 ] 2>/dev/null || lines=200
+  [ "$lines" -le 1000 ] 2>/dev/null || lines=1000
+  logfile=$LOGS_DIR/$name.log
+  [ -f "$logfile" ] || { err "missing: $logfile"; exit 3; }
+  tail -n "$lines" "$logfile" 2>/dev/null || exit 1
+}
+
+cmd_export_log() {
+  local name logfile dest
+  name=$1
+  case "$name" in
+    keymint|injector) ;;
+    *) err "log must be keymint or injector"; exit 2 ;;
+  esac
+  logfile=$LOGS_DIR/$name.log
+  [ -f "$logfile" ] || { err "missing: $logfile"; exit 3; }
+  mkdir -p "$EXPORTS/logs" 2>/dev/null || { err "cannot create $EXPORTS/logs"; exit 7; }
+  dest=$EXPORTS/logs/$name-$(date +%Y%m%d-%H%M%S).log
+  cp -f "$logfile" "$dest" 2>/dev/null || { err "failed to write $dest"; exit 7; }
+  chmod 0644 "$dest" 2>/dev/null || true
+  field ok 1
+  field path "$dest"
+}
+
+cmd_keybox_status() {
+  local which file exists
+  which=${1:-tee}
+  case "$which" in
+    tee) file=$KEYBOX_FILE ;;
+    strongbox) file=$STRONGBOX_FILE ;;
+    *) err "keybox target must be tee or strongbox"; exit 2 ;;
+  esac
+  exists=0
+  [ -f "$file" ] && exists=1
+  field target "$which"
+  field path "$file"
+  field exists "$exists"
+  field bytes "$(file_size "$file")"
+  field mtime "$(file_mtime "$file")"
+  field sha256 "$(file_sha256 "$file")"
+  if [ "$exists" = "1" ]; then
+    field keys_ec "$(count_matches 'algorithm="ecdsa"' "$file")"
+    field keys_rsa "$(count_matches 'algorithm="rsa"' "$file")"
+    field certs "$(count_matches '<Certificate[ >]' "$file")"
+    field private_keys "$(count_matches '<PrivateKey' "$file")"
+    field revoked "$(count_matches '<Revocation' "$file")"
+    field device_ids "$(sed -n 's/.*<Keybox[^>]*DeviceID="\([^"]*\)".*/\1/p' "$file" 2>/dev/null | sort -u | tr '\n' ',' | sed 's/,$//')"
+  fi
+}
+
+cmd_keybox_history() {
+  local which limit count
+  which=${1:-tee}
+  limit=${2:-20}
+  case "$which" in
+    tee|strongbox) ;;
+    *) err "keybox target must be tee or strongbox"; exit 2 ;;
+  esac
+  case "$limit" in
+    ''|*[!0-9]*) limit=20 ;;
+  esac
+  field target "$which"
+  if [ ! -f "$HISTORY_FILE" ]; then
+    field count 0
+    return 0
+  fi
+  count=$(grep -c "^$which|" "$HISTORY_FILE" 2>/dev/null || true)
+  field count "${count:-0}"
+  grep "^$which|" "$HISTORY_FILE" 2>/dev/null | tail -n "$limit" | while IFS='|' read -r ts target old_sha new_sha old_certs new_certs action; do
+    field entry "$ts|$target|$old_sha|$new_sha|$old_certs|$new_certs|$action"
+  done
+}
+
+download() {
+  if command -v curl >/dev/null 2>&1; then
+    curl --connect-timeout 10 -fLs "$1"
+  elif command -v busybox >/dev/null 2>&1; then
+    busybox wget -q -O - "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O - "$1"
+  else
+    return 4
+  fi
+}
+
+cmd_keybox_download() {
+  local source url out tmp
+  source=${1:-yurikey}
+  case "$source" in
+    yurikey) url="https://raw.githubusercontent.com/Yurii0307/yurikey/main/key" ;;
+    integrity) url="https://github.com/MeowDump/Integrity-Box/releases/download/archive/Megatron" ;;
+    *) err "keybox-download: unknown source: $source"; exit 2 ;;
+  esac
+  ensure_state
+  out=$STATE/keybox-online-$source.raw
+  tmp=$out.tmp.$$
+  if ! download "$url" > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    err "failed to download keybox from $source"
+    exit 4
+  fi
+  if [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    err "downloaded keybox is empty: $source"
+    exit 4
+  fi
+  chmod 0600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$out" || { rm -f "$tmp"; err "failed to store $out"; exit 7; }
+  field ok 1
+  field path "$out"
+  field bytes "$(file_size "$out")"
+  field source "$source"
+}
+
+cmd_keybox_online_clean() {
+  local path
+  path=$1
+  case "$path" in
+    *..*) err "keybox-online-clean: path must not contain .."; exit 2 ;;
+    "$STATE"/keybox-online-*.raw) ;;
+    *) err "keybox-online-clean: path must be in $STATE"; exit 2 ;;
+  esac
+  rm -f "$path" || { err "failed to remove $path"; exit 7; }
+  field ok 1
+}
+
+cmd_keybox_auto() {
+  local action key val tmp
+  action=${1:-get}
+  ensure_state
+  case "$action" in
+    get)
+      field enabled "$(sed -n 's/^enabled=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      field interval_hours "$(sed -n 's/^interval_hours=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      field source "$(sed -n 's/^source=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      field next_run "$(sed -n 's/^next_run=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      field last_run "$(sed -n 's/^last_run=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      field last_result "$(sed -n 's/^last_result=//p' "$AUTO_FILE" 2>/dev/null | head -1)"
+      ;;
+    set)
+      shift
+      [ "$#" -gt 0 ] || { err "keybox-auto set needs key=value"; exit 2; }
+      tmp=$AUTO_FILE.tmp.$$
+      if [ -f "$AUTO_FILE" ]; then
+        cp -f "$AUTO_FILE" "$tmp" 2>/dev/null || { err "failed to read $AUTO_FILE"; exit 7; }
+      else
+        : > "$tmp"
+      fi
+      for arg in "$@"; do
+        key=${arg%%=*}
+        val=${arg#*=}
+        case "$key" in
+          enabled)
+            case "$val" in 0|1) ;; *) rm -f "$tmp"; err "enabled must be 0 or 1"; exit 2 ;; esac
+            ;;
+          interval_hours)
+            case "$val" in 12|24|48|72|120|168) ;; *) rm -f "$tmp"; err "interval_hours must be 12, 24, 48, 72, 120 or 168"; exit 2 ;; esac
+            ;;
+          source)
+            case "$val" in yurikey|integrity) ;; *) rm -f "$tmp"; err "source must be yurikey or integrity"; exit 2 ;; esac
+            ;;
+          next_run|last_run)
+            case "$val" in ''|*[!0-9]*) rm -f "$tmp"; err "$key must be a timestamp"; exit 2 ;; esac
+            ;;
+          last_result)
+            case "$val" in ok|fail|never) ;; *) rm -f "$tmp"; err "last_result must be ok, fail or never"; exit 2 ;; esac
+            ;;
+          *)
+            rm -f "$tmp"
+            err "unknown keybox-auto key: $key"
+            exit 2
+            ;;
+        esac
+        grep -v "^$key=" "$tmp" > "$tmp.new" 2>/dev/null || true
+        printf '%s=%s\n' "$key" "$val" >> "$tmp.new"
+        mv -f "$tmp.new" "$tmp"
+      done
+      if [ "$(sed -n 's/^enabled=//p' "$tmp" | head -1)" = "1" ]; then
+        case "$(sed -n 's/^next_run=//p' "$tmp" | head -1)" in
+          ''|0) printf 'next_run=%s\n' "$(date +%s)" >> "$tmp" ;;
+        esac
+      fi
+      chmod 0600 "$tmp" 2>/dev/null || true
+      if ! mv -f "$tmp" "$AUTO_FILE"; then
+        rm -f "$tmp"
+        err "failed to replace $AUTO_FILE"
+        exit 7
+      fi
+      field ok 1
+      ;;
+    *) err "keybox-auto must be get or set"; exit 2 ;;
+  esac
+}
+
+cmd_keybox_rotate() {
+  local which src target tmp old_sha new_sha old_certs new_certs rc
+  which=${1:-tee}
+  src=$2
+  case "$which" in
+    tee) target=$KEYBOX_FILE ;;
+    strongbox) target=$STRONGBOX_FILE ;;
+    *) err "keybox target must be tee or strongbox"; exit 2 ;;
+  esac
+  case "$src" in
+    /*) ;;
+    *) err "path must be absolute"; exit 2 ;;
+  esac
+  [ -f "$src" ] || { err "missing source: $src"; exit 3; }
+
+  old_sha=$(file_sha256 "$target")
+  old_certs=$(count_matches '<Certificate[ >]' "$target")
+  lock_write
+  tmp=$OMK_DATA/.keybox.rotate.$$
+  stage_payload "$src" "$tmp" || { rm -f "$tmp"; unlock_write; exit 5; }
+  install_keybox "$which" "$tmp"
+  rc=$?
+  rm -f "$tmp"
+  if [ "$rc" = "0" ]; then
+    new_sha=$(file_sha256 "$target")
+    new_certs=$(count_matches '<Certificate[ >]' "$target")
+    ensure_state
+    printf '%s|%s|%s|%s|%s|%s|rotate\n' "$(date +%s)" "$which" "$old_sha" "$new_sha" "$old_certs" "$new_certs" >> "$HISTORY_FILE"
+    chmod 0600 "$HISTORY_FILE" 2>/dev/null || true
+    prune_backups "keybox-$which"
+    field rotated 1
+    field history "$HISTORY_FILE"
+  fi
+  unlock_write
+  exit $rc
+}
+
+cmd_keybox_policy() {
+  local action value tmp
+  action=${1:-get}
+  value=$2
+  ensure_state
+  case "$action" in
+    get)
+      field expected_chain "$(sed -n 's/^expected_chain=//p' "$POLICY_FILE" 2>/dev/null | head -1)"
+      ;;
+    set)
+      case "$value" in
+        auto|tee|rkp|software|strongbox) ;;
+        *) err "expected_chain must be auto, tee, rkp, software or strongbox"; exit 2 ;;
+      esac
+      tmp=$POLICY_FILE.tmp.$$
+      printf 'expected_chain=%s\n' "$value" > "$tmp" || { rm -f "$tmp"; err "failed to write $tmp"; exit 7; }
+      chmod 0600 "$tmp" 2>/dev/null || true
+      mv -f "$tmp" "$POLICY_FILE" || { rm -f "$tmp"; err "failed to replace $POLICY_FILE"; exit 7; }
+      field ok 1
+      field expected_chain "$value"
+      ;;
+    *) err "keybox-policy must be get or set"; exit 2 ;;
+  esac
+}
+
+cmd_keybox_install() {
+  local which src tmp rc
+  which=${1:-tee}
+  src=$2
+  [ -d "$OMK_DATA" ] || { err "OMK data directory is missing"; exit 3; }
+
+  lock_write
+  tmp=$OMK_DATA/.keybox.tmp.$$
+  if ! stage_payload "$src" "$tmp"; then
+    rm -f "$tmp"
+    unlock_write
+    exit 5
+  fi
+
+  install_keybox "$which" "$tmp"
+  rc=$?
+  rm -f "$tmp"
+  unlock_write
+  exit $rc
+}
+
+cmd_keybox_import_path() {
+  local which src
+  which=${1:-tee}
+  src=$2
+  case "$src" in
+    /*) ;;
+    *) err "path must be absolute"; exit 2 ;;
+  esac
+  [ -f "$src" ] || { err "missing: $src"; exit 3; }
+  cmd_keybox_install "$which" "$src"
+}
+
+cmd_keybox_restore_aosp() {
+  local src
+  src=$OMK_MOD/keybox.xml
+  [ -f "$src" ] || { err "bundled AOSP keybox not found: $src"; exit 3; }
+  cmd_keybox_install tee "$src"
+}
+
+cmd_keybox_remove_strongbox() {
+  local old
+  if [ ! -f "$STRONGBOX_FILE" ]; then
+    field ok 1
+    field removed 0
+    return 0
+  fi
+  ensure_state
+  old=$BACKUPS/keybox-strongbox-$(date +%Y%m%d-%H%M%S).xml
+  cp -f "$STRONGBOX_FILE" "$old" 2>/dev/null || true
+  chmod 0600 "$old" 2>/dev/null || true
+  rm -f "$STRONGBOX_FILE" || { err "failed to remove $STRONGBOX_FILE"; exit 7; }
+  field ok 1
+  field removed 1
+}
+
+cmd_find_keybox() {
+  local candidate
+  for candidate in \
+    /sdcard/Download/keybox.xml \
+    /sdcard/Download/omk/keybox.xml \
+    /sdcard/Download/KeymintPanel/keybox.xml \
+    /sdcard/keybox.xml \
+    /storage/emulated/0/Download/keybox.xml; do
+    [ -f "$candidate" ] || continue
+    grep -q '<AndroidAttestation' "$candidate" 2>/dev/null || continue
+    field path "$candidate"
+    field bytes "$(file_size "$candidate")"
+    field mtime "$(file_mtime "$candidate")"
+  done
+  return 0
+}
+
+cmd_permissions() {
+  local f
+  [ -d "$OMK_DATA" ] || { field ok 0; field reason "omk data directory missing"; exit 3; }
+  ensure_omk_dir_perms
+  if [ -d "$LOGS_DIR" ]; then
+    for f in "$LOGS_DIR"/*; do
+      [ -f "$f" ] || continue
+      keystore_owner "$f" 2>/dev/null || true
+      chmod 0660 "$f" 2>/dev/null || true
+    done
+  fi
+  for f in "$CONFIG_FILE" "$INJECTOR_FILE" "$KEYBOX_FILE" "$STRONGBOX_FILE"; do
+    [ -f "$f" ] || continue
+    keystore_owner "$f" 2>/dev/null || true
+    chmod 0600 "$f" 2>/dev/null || true
+    fix_label "$f" "$OMK_DATA"
+  done
+  field ok 1
+}
+
+cmd_backup_meta() {
+  local file
+  file=$1
+  field name "$(basename "$file")"
+  field bytes "$(file_size "$file")"
+  field mtime "$(file_mtime "$file")"
+}
+
+cmd_backup_create() {
+  local name dest files f
+  ensure_state
+  [ -d "$OMK_DATA" ] || { err "OMK data directory is missing"; exit 3; }
+  name=${1:-manual}
+  case "$name" in
+    *[!A-Za-z0-9_-]*) name=manual ;;
+  esac
+  dest=$BACKUPS/bundle-$name-$(date +%Y%m%d-%H%M%S).tar
+  files=
+  for f in config.toml injector.toml keybox.xml keybox_strongbox.xml; do
+    [ -f "$OMK_DATA/$f" ] && files="$files $f"
+  done
+  [ -n "$files" ] || { err "nothing to back up"; exit 3; }
+  # shellcheck disable=SC2086
+  tar -cf "$dest" -C "$OMK_DATA" $files 2>/dev/null || {
+    err "tar failed"
+    rm -f "$dest"
+    exit 7
+  }
+  chmod 0600 "$dest" 2>/dev/null || true
+  field ok 1
+  field path "$dest"
+  field bytes "$(file_size "$dest")"
+}
+
+cmd_backup_list() {
+  local f
+  ensure_state
+  # shellcheck disable=SC2012
+  ls -1t "$BACKUPS"/bundle-*.tar 2>/dev/null | while IFS= read -r f; do
+    cmd_backup_meta "$f"
+  done
+  return 0
+}
+
+cmd_backup_restore() {
+  local name src tmpdir restored failed f
+  name=$1
+  case "$name" in
+    ''|*/*|*..*) err "invalid backup name"; exit 2 ;;
+  esac
+  src=$BACKUPS/$name
+  [ -f "$src" ] || { err "missing backup: $name"; exit 3; }
+  [ -d "$OMK_DATA" ] || { err "OMK data directory is missing"; exit 3; }
+
+  lock_write
+  tmpdir=$STATE/restore.$$
+  mkdir -p "$tmpdir" || { unlock_write; err "failed to create temp dir"; exit 7; }
+  if ! tar -xf "$src" -C "$tmpdir" 2>/dev/null; then
+    rm -rf "$tmpdir"
+    unlock_write
+    err "tar extraction failed"
+    exit 6
+  fi
+
+  restored=0
+  failed=0
+  for f in config.toml injector.toml keybox.xml keybox_strongbox.xml; do
+    [ -f "$tmpdir/$f" ] || continue
+    case "$f" in
+      config.toml) install_toml config "$tmpdir/$f" >/dev/null || failed=1 ;;
+      injector.toml) install_toml injector "$tmpdir/$f" >/dev/null || failed=1 ;;
+      keybox.xml) install_keybox tee "$tmpdir/$f" >/dev/null || failed=1 ;;
+      keybox_strongbox.xml) install_keybox strongbox "$tmpdir/$f" >/dev/null || failed=1 ;;
+    esac
+    restored=$((restored + 1))
+  done
+
+  rm -rf "$tmpdir"
+  unlock_write
+  [ "$restored" -gt 0 ] || { err "backup contains no recognized file"; exit 6; }
+  [ "$failed" = "0" ] || { err "one or more files could not be restored"; exit 7; }
+  field ok 1
+  field restored "$restored"
+}
+
+cmd_backup_delete() {
+  local name src
+  name=$1
+  case "$name" in
+    ''|*/*|*..*) err "invalid backup name"; exit 2 ;;
+  esac
+  src=$BACKUPS/$name
+  [ -f "$src" ] || { err "missing backup: $name"; exit 3; }
+  rm -f "$src" || { err "failed to remove backup"; exit 7; }
+  field ok 1
+}
+
+# Hides the panel's own manager entry while keeping every file in place. The
+# boot anchor in /data/adb/service.d re-creates the OMK links and restores
+# module.prop whenever fusion cannot stay active.
+hide_panel_prop() {
+  local prop
+  prop=$PANEL_DIR/module.prop
+  [ -f "$prop" ] || return 0
+  [ -f "$ANCHOR" ] || { field hidden 0; return 1; }
+  ensure_state
+  cp -f "$prop" "$STATE/module.prop.hidden" 2>/dev/null || { field hidden 0; return 1; }
+  chmod 0600 "$STATE/module.prop.hidden" 2>/dev/null || true
+  # A second copy stays next to the module files, in case the state directory
+  # is wiped while the entry is hidden.
+  cp -f "$prop" "$PANEL_DIR/module.prop.off" 2>/dev/null || true
+  chmod 0644 "$PANEL_DIR/module.prop.off" 2>/dev/null || true
+  rm -f "$prop" 2>/dev/null || { field hidden 0; return 1; }
+  field hidden 1
+  return 0
+}
+
+restore_panel_prop() {
+  local prop
+  local backup
+  prop=$PANEL_DIR/module.prop
+  [ -f "$prop" ] && return 0
+  if [ -f "$STATE/module.prop.hidden" ]; then
+    backup=$STATE/module.prop.hidden
+  elif [ -f "$PANEL_DIR/module.prop.off" ]; then
+    backup=$PANEL_DIR/module.prop.off
+  else
+    return 1
+  fi
+  mkdir -p "$PANEL_DIR" 2>/dev/null || return 1
+  cp -f "$backup" "$prop" 2>/dev/null || return 1
+  chown 0:0 "$prop" 2>/dev/null || true
+  chmod 0644 "$prop" 2>/dev/null || true
+  return 0
+}
+
+cmd_self_uninstall() {
+  err "Keymint Panel is built into the OhMyKeymint module; uninstall the module instead"
+  exit 2
+  local name link target
+  for name in webroot action.sh; do
+    link=$OMK_MOD/$name
+    [ -L "$link" ] || continue
+    target=$(readlink "$link" 2>/dev/null)
+    case "$target" in
+      "$PANEL_DIR"/*) rm -f "$link" ;;
+      */keymint_panel/*|*/.keymint_panel/*) rm -f "$link" ;;
+    esac
+  done
+  rm -f "$ANCHOR" 2>/dev/null || true
+  rm -rf "$STATE" 2>/dev/null || true
+  case "$(basename "$PANEL_DIR")" in
+    keymint_panel|.keymint_panel) rm -rf "$PANEL_DIR" 2>/dev/null || true ;;
+  esac
+  rm -rf /data/adb/modules/keymint_panel /data/adb/modules/.keymint_panel 2>/dev/null || true
+  rm -rf /data/adb/modules_update/keymint_panel /data/adb/modules_update/.keymint_panel 2>/dev/null || true
+  field ok 1
+}
+
+cmd_integrate() {
+  local mode marker webroot action target
+  mode=${1:-status}
+  ensure_state
+  marker=$STATE/integrate
+  webroot=$OMK_MOD/webroot
+  action=$OMK_MOD/action.sh
+
+  case "$mode" in
+    status)
+      enabled=1
+      if [ ! -L "$webroot" ] || [ "$(readlink "$webroot" 2>/dev/null)" != "$PANEL_DIR/webroot" ]; then
+        enabled=0
+      fi
+      if [ ! -L "$action" ] || [ "$(readlink "$action" 2>/dev/null)" != "$PANEL_DIR/action.sh" ]; then
+        enabled=0
+      fi
+      field supported "$(bool test -d "$OMK_MOD")"
+      field builtin 1
+      field enabled "$enabled"
+      field disabled "$(bool test -f "$STATE/integrate.off")"
+      hidden=0
+      if [ ! -f "$PANEL_DIR/module.prop" ] && [ -f "$STATE/module.prop.hidden" ]; then
+        hidden=1
+      fi
+      field hidden "$hidden"
+      field omk_webroot_exists "$(bool test -e "$webroot")"
+      field omk_action_exists "$(bool test -e "$action")"
+      field webroot_target "$(readlink "$webroot" 2>/dev/null)"
+      field action_target "$(readlink "$action" 2>/dev/null)"
+      field panel_webroot "$PANEL_DIR/webroot"
+      ;;
+    on)
+      [ -d "$OMK_MOD" ] || { err "OhMyKeymint module not found: $OMK_MOD"; exit 3; }
+      [ -d "$PANEL_DIR/webroot" ] || { err "panel webroot is missing"; exit 3; }
+      if [ -e "$webroot" ] && [ ! -L "$webroot" ]; then
+        err "OhMyKeymint already has its own webroot directory; refusing to replace it"
+        exit 6
+      fi
+      target=$(readlink "$webroot" 2>/dev/null)
+      if [ -n "$target" ] && [ "$target" != "$PANEL_DIR/webroot" ]; then
+        err "OhMyKeymint webroot points to another module; refusing to replace it"
+        exit 6
+      fi
+      rm -f "$webroot"
+      ln -s "$PANEL_DIR/webroot" "$webroot" || { err "failed to create webroot link"; exit 7; }
+
+      if [ -e "$action" ] && [ ! -L "$action" ]; then
+        rm -f "$webroot"
+        err "OhMyKeymint already has its own action.sh; refusing to replace it"
+        exit 6
+      fi
+      target=$(readlink "$action" 2>/dev/null)
+      if [ -n "$target" ] && [ "$target" != "$PANEL_DIR/action.sh" ]; then
+        rm -f "$webroot"
+        err "OhMyKeymint action.sh points to another module; refusing to replace it"
+        exit 6
+      fi
+      rm -f "$action"
+      ln -s "$PANEL_DIR/action.sh" "$action" || {
+        rm -f "$webroot"
+        err "failed to create action link"
+        exit 7
+      }
+      ensure_state
+      : > "$marker" || { err "failed to record integration state"; exit 7; }
+      rm -f "$STATE/integrate.off" 2>/dev/null || true
+      field ok 1
+      field enabled 1
+      hide_panel_prop || true
+      ;;
+    off)
+      for target in "$webroot" "$action"; do
+        [ -L "$target" ] || continue
+        case "$(readlink "$target" 2>/dev/null)" in
+          "$PANEL_DIR"/*) rm -f "$target" ;;
+        esac
+      done
+      rm -f "$marker" 2>/dev/null || true
+      ensure_state
+      : > "$STATE/integrate.off" 2>/dev/null || true
+      restore_panel_prop || true
+      field ok 1
+      field enabled 0
+      field disabled 1
+      field hidden 0
+      ;;
+    restore)
+      restore_panel_prop || true
+      field ok 1
+      if [ -f "$PANEL_DIR/module.prop" ]; then field hidden 0; else field hidden 1; fi
+      ;;
+    *)
+      err "integrate mode must be status, on, off or restore"
+      exit 2
+      ;;
+  esac
+}
+
+SB_TARGETS="/system/etc/permissions/android.hardware.strongbox_keystore.xml /system_ext/etc/permissions/android.hardware.strongbox_keystore.xml /vendor/etc/permissions/android.hardware.strongbox_keystore.xml /product/etc/permissions/android.hardware.strongbox_keystore.xml"
+
+sb_targets_present() {
+  local n=0 t
+  for t in $SB_TARGETS; do [ -e "$t" ] && n=$((n + 1)); done
+  echo "$n"
+}
+
+sb_mounted() {
+  local t
+  for t in $SB_TARGETS; do
+    [ -f "$t" ] || continue
+    grep -q "OMK-STRONGBOX-MASK" "$t" 2>/dev/null && { echo 1; return; }
+  done
+  echo 0
+}
+
+sb_declared() {
+  local t
+  for t in $SB_TARGETS; do
+    [ -f "$t" ] || continue
+    grep -q 'android.hardware.strongbox_keystore' "$t" 2>/dev/null && { echo 1; return; }
+  done
+  echo 0
+}
+
+cmd_strongbox() {
+  action=${1:-status}
+  case "$action" in
+    status)
+      field strongbox_feature_flag "$(bool test -f "$OMK_STATE/strongbox_feature_mask")"
+      field strongbox_feature_targets "$(sb_targets_present)"
+      field strongbox_feature_declared "$(sb_declared)"
+      field strongbox_feature_mounted "$(sb_mounted)"
+      ;;
+    on)
+      mkdir -p "$OMK_STATE"
+      : > "$OMK_STATE/strongbox_feature_mask"
+      chmod 0600 "$OMK_STATE/strongbox_feature_mask"
+      field strongbox_feature_flag 1
+      field needs_reboot 1
+      field applies "next boot"
+      ;;
+    off)
+      rm -f "$OMK_STATE/strongbox_feature_mask"
+      field strongbox_feature_flag 0
+      field needs_reboot 1
+      field applies "next boot (the running boot keeps the mask until restart)"
+      ;;
+    *)
+      err "strongbox: unknown action: $action"
+      exit 2
+      ;;
+  esac
+}
+
+cmd_status() {
+  local sdk model release keymint_daemon injector_daemon keymint_pid keystore_pid keystore_pids keystore_each maps injector_path injected payload_pid payload_id pending
+  sdk=$(getprop ro.build.version.sdk 2>/dev/null)
+  model=$(getprop ro.product.model 2>/dev/null)
+  release=$(getprop ro.build.version.release 2>/dev/null)
+
+  field helper 1
+  field android_sdk "${sdk:-0}"
+  field android_release "$release"
+  field device_model "$model"
+  field panel_version "${PANEL_VERSION}-builtin"
+  field panel_builtin 1
+  field panel_path "$PANEL_DIR"
+
+  field omk_installed "$(bool test -d "$OMK_MOD")"
+  field omk_disabled "$(bool test -e "$OMK_MOD/disable")"
+  field omk_pending_remove "$(bool test -e "$OMK_MOD/remove")"
+  field omk_version "$(sed -n 's/^version=//p' "$OMK_MOD/module.prop" 2>/dev/null | head -n1)"
+  field omk_version_code "$(sed -n 's/^versionCode=//p' "$OMK_MOD/module.prop" 2>/dev/null | head -n1)"
+
+  field omk_data_exists "$(bool test -d "$OMK_DATA")"
+  field config_exists "$(bool test -f "$CONFIG_FILE")"
+  field injector_exists "$(bool test -f "$INJECTOR_FILE")"
+  field keybox_exists "$(bool test -f "$KEYBOX_FILE")"
+  field omk_webui_exists "$(bool test -e "$OMK_MOD/webroot")"
+  field strongbox_feature_flag "$(bool test -f "$OMK_STATE/strongbox_feature_mask")"
+  field strongbox_feature_targets "$(sb_targets_present)"
+  field strongbox_feature_declared "$(sb_declared)"
+  field strongbox_feature_mounted "$(sb_mounted)"
+  field strongbox_exists "$(bool test -f "$STRONGBOX_FILE")"
+  field config_mtime "$(file_mtime "$CONFIG_FILE")"
+  field injector_mtime "$(file_mtime "$INJECTOR_FILE")"
+  field keybox_mtime "$(file_mtime "$KEYBOX_FILE")"
+
+  keymint_daemon=$(cat "$OMK_STATE/keymint-daemon.pid" 2>/dev/null)
+  injector_daemon=$(cat "$OMK_STATE/injector-daemon.pid" 2>/dev/null)
+  field keymint_daemon_pid "${keymint_daemon:-0}"
+  field injector_daemon_pid "${injector_daemon:-0}"
+  field keymint_daemon_alive "$(bool alive "${keymint_daemon:-}")"
+  field injector_daemon_alive "$(bool alive "${injector_daemon:-}")"
+
+  keymint_pid=$(pidof keymint 2>/dev/null | awk '{print $1}')
+  [ -n "$keymint_pid" ] || keymint_pid=$keymint_daemon
+  field keymint_pid "${keymint_pid:-0}"
+  field keymint_alive "$(bool alive "${keymint_pid:-}")"
+
+  keystore_pids=$(pidof keystore2 2>/dev/null)
+  keystore_pid=$(printf '%s\n' "$keystore_pids" | awk 'NF {print $1; exit}')
+  field keystore_pid "${keystore_pid:-0}"
+
+  # Mirror OhMyKeymint's injector-daemon check: first the payload identifier
+  # from injector.payload, then the injector binary path (used when the FD
+  # handoff failed and the payload was loaded directly from disk). Checking
+  # only the identifier would report a false "not injected" in that fallback.
+  injected=0
+  if [ -n "$keystore_pids" ]; then
+    for keystore_each in $keystore_pids; do
+      maps=/proc/$keystore_each/maps
+      [ -r "$maps" ] || continue
+
+      if [ -r "$OMK_STATE/injector.payload" ]; then
+        while read -r payload_pid payload_id _rest; do
+          if [ "$payload_pid" = "$keystore_each" ] && [ -n "$payload_id" ] &&
+            grep -qF "$payload_id" "$maps" 2>/dev/null; then
+            injected=1
+            break
+          fi
+        done < "$OMK_STATE/injector.payload"
+      fi
+
+      if [ "$injected" = "0" ]; then
+        for injector_path in /data/adb/omk/inject \
+          "$OMK_MOD/inject" "$OMK_MOD/libs/arm64-v8a/inject" "$OMK_MOD/libs/x86_64/inject"; do
+          if grep -qF "$injector_path" "$maps" 2>/dev/null; then
+            injected=1
+            break
+          fi
+        done
+      fi
+
+      [ "$injected" = "1" ] && break
+    done
+  fi
+  field injected "$injected"
+
+  field logs_dir_exists "$(bool test -d "$LOGS_DIR")"
+  field keymint_log_bytes "$(file_size "$LOGS_DIR/keymint.log")"
+  field injector_log_bytes "$(file_size "$LOGS_DIR/injector.log")"
+
+  pending=0
+  if [ -e "$OMK_STATE/restart.keymint" ] || [ -e "$OMK_STATE/restart.injector" ] || [ -e "$OMK_STATE/restart.all" ]; then
+    pending=1
+  fi
+  field restart_pending "$pending"
+
+  if [ -d /data/adb/ksu ]; then
+    field root_manager KSU
+  elif [ -d /data/adb/ap ]; then
+    field root_manager APATCH
+  elif [ -d /data/adb/magisk ]; then
+    field root_manager MAGISK
+  else
+    field root_manager UNKNOWN
+  fi
+
+  # shellcheck disable=SC2012
+  field backup_count "$(ls -1 "$BACKUPS"/bundle-*.tar 2>/dev/null | wc -l | tr -d ' ')"
+  field now "$(date +%s)"
+}
+
+cmd_selftest() {
+  field ok 1
+  field panel_dir "$PANEL_DIR"
+  field state_dir "$STATE"
+  field has_base64 "$(command -v base64 >/dev/null 2>&1 && echo 1 || echo 0)"
+  field has_sha256sum "$(command -v sha256sum >/dev/null 2>&1 && echo 1 || echo 0)"
+  field has_tar "$(command -v tar >/dev/null 2>&1 && echo 1 || echo 0)"
+  field has_pidof "$(command -v pidof >/dev/null 2>&1 && echo 1 || echo 0)"
+  if touch "$STATE/.selftest" 2>/dev/null; then
+    rm -f "$STATE/.selftest"
+    field can_write_state 1
+  else
+    field can_write_state 0
+  fi
+}
+
+cmd_diag() {
+  sub=$1
+  [ -n "$sub" ] && shift
+  case "$sub" in
+    status|doctor|route|keybox|surface) ;;
+    *) err "diag: unsupported subcommand: ${sub:-<empty>}"; exit 2 ;;
+  esac
+  bin=$OMK_MOD/omkctl
+  [ -f "$bin" ] || bin=$OMK_MOD/libs/arm64-v8a/omkctl
+  [ -f "$bin" ] || { err "omkctl not found in $OMK_MOD"; exit 3; }
+  sh "$bin" "$sub" "$@"
+}
+
+usage() {
+  cat <<'EOF'
+Keymint Panel helper
+
+  status                          runtime and file status (key=value)
+  read <config|injector|keybox|keybox_strongbox>
+  read-any <absolute-path>
+  write <config|injector> [path]  write atomically (path, or base64 on stdin)
+  restart <keymint|injector|all>  request a restart
+  start-daemons                   run OhMyKeymint service.sh when stopped
+  log <keymint|injector> [lines]
+  export-log <keymint|injector>
+  keybox-status [tee|strongbox]
+  keybox-install <tee|strongbox> [path]  install (path, or base64 on stdin)
+  keybox-import <tee|strongbox> <absolute-path>
+  keybox-aosp                     restore the bundled AOSP software keybox
+  keybox-remove-strongbox
+  keybox-history [tee|strongbox] [limit]
+  keybox-rotate <tee|strongbox> <absolute-path>
+  keybox-download <yurikey|integrity>  download a hosted keybox (raw, base64/encoded)
+  keybox-online-clean <absolute-path>   remove a downloaded temporary keybox
+  keybox-auto get                       read scheduled refresh settings
+  keybox-auto set enabled=0|1 interval_hours=12|24|48|72|120|168 source=yurikey|integrity
+  keybox-policy get|set [auto|tee|rkp|software|strongbox]
+  find-keybox                     list candidate keybox files in Download
+  permissions                     repair OMK file ownership and modes
+  self-uninstall                  disabled (panel is built into the module)
+  integrate <status>              report the built-in state
+  backup-create [label]
+  backup-list
+  backup-restore <name>
+  backup-delete <name>
+  strongbox [status|on|off]       system StrongBox feature mask (applies next boot)
+  diag <status|doctor|route|keybox|surface> [args]  run the module's omkctl
+  selftest
+EOF
+}
+
+need_root
+
+case "$1" in
+  status) ensure_state; cmd_status ;;
+  read) shift; cmd_read "$@" ;;
+  read-any) shift; cmd_read_any "$@" ;;
+  write) shift; cmd_write "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
+  start-daemons) cmd_start_daemons ;;
+  log) shift; cmd_log "$@" ;;
+  export-log) shift; cmd_export_log "$@" ;;
+  keybox-status) shift; cmd_keybox_status "$@" ;;
+  keybox-install) shift; cmd_keybox_install "$@" ;;
+  keybox-import) shift; cmd_keybox_import_path "$@" ;;
+  keybox-aosp) cmd_keybox_restore_aosp ;;
+  keybox-remove-strongbox) cmd_keybox_remove_strongbox ;;
+  keybox-history) shift; cmd_keybox_history "$@" ;;
+  keybox-rotate) shift; cmd_keybox_rotate "$@" ;;
+  keybox-download) shift; cmd_keybox_download "$@" ;;
+  keybox-online-clean) shift; cmd_keybox_online_clean "$@" ;;
+  keybox-auto) shift; cmd_keybox_auto "$@" ;;
+  keybox-policy) shift; cmd_keybox_policy "$@" ;;
+  find-keybox) cmd_find_keybox ;;
+  permissions) cmd_permissions ;;
+  self-uninstall) cmd_self_uninstall ;;
+  integrate) shift; cmd_integrate "$@" ;;
+  backup-create) shift; cmd_backup_create "$@" ;;
+  backup-list) cmd_backup_list ;;
+  backup-restore) shift; cmd_backup_restore "$@" ;;
+  backup-delete) shift; cmd_backup_delete "$@" ;;
+  diag) shift; cmd_diag "$@" ;;
+  strongbox) shift; cmd_strongbox "$@" ;;
+  selftest) ensure_state; cmd_selftest ;;
+  help|-h|--help|'') usage ;;
+  *) err "unknown command: $1"; usage >&2; exit 2 ;;
+esac

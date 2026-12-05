@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OMK-STRONGBOX-MASK
+     Bind-mounted over the platform's android.hardware.strongbox_keystore feature
+     declaration by Oh My Keymint when the user enables the system feature mask.
+     Intentionally declares no features, so PackageManager reports the device as
+     having no StrongBox keystore. Remove the flag file and reboot to undo. -->
+<permissions>
+</permissions>

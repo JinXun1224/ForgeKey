@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111318" media="(prefers-color-scheme: dark)">
+<title>ForgeKey</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="appbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l7 2.7v5.1c0 4.4-2.9 7.7-7 9.2-4.1-1.5-7-4.8-7-9.2V5.7z"></path>
+        <path d="M9.3 11.8l1.9 1.9 3.6-3.7"></path>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <h1>ForgeKey</h1>
+      <div class="statusline"><span id="status-dot" class="dot"></span><span id="subtitle">ForgeKey</span></div>
+    </div>
+  </div>
+  <div class="appbar-actions">
+    <button id="btn-theme" class="icon-btn" aria-label="theme">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="4"></circle>
+        <path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"></path>
+      </svg>
+    </button>
+    <button id="btn-lang" class="icon-btn text-btn" aria-label="switch language">中/EN</button>
+    <button id="btn-refresh" class="icon-btn" aria-label="refresh">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"></path>
+        <path d="M20.5 3.5V9H15"></path>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<div id="banner-host" class="banner-host"></div>
+<main id="view" class="view"></main>
+<nav id="tabbar" class="tabbar" role="tablist"></nav>
+<div id="toast-host" class="toast-host" aria-live="polite"></div>
+
+<script src="js/i18n.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/toml.js"></script>
+<script src="js/x509.js"></script>
+<script src="js/keybox.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/omkext.js"></script>
+<script src="js/store.js"></script>
+<script src="js/views/dashboard.js"></script>
+<script src="js/views/scope.js"></script>
+<script src="js/views/config.js"></script>
+<script src="js/views/keybox.js"></script>
+<script src="js/views/tools.js"></script>
+<script src="js/views/diag.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

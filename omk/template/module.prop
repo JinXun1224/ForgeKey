@@ -1,0 +1,7 @@
+id=oh_my_keymint
+name=ForgeKey
+version=${versionName}
+versionCode=${versionCode}
+author=James Clef, JinXun
+description=Custom keystore implementation for Android Keystore Spoofer
+updateJson=https://raw.githubusercontent.com/JinXun1224/ForgeKey/main/update.json
